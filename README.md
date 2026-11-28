@@ -4,7 +4,7 @@ Bot HolliHop ma'lumotidan oylik ketganlar ro'yxatini va STAT jadvalini yangilayd
 
 ## Nima qiladi
 
-Har kuni `KETGANLAR_TIME` da (standart 20:00) ishga tushadi. Oyning 2-sanasidan oxirgi kunidan bir kun oldingacha ishlaydi, 1-sana va oxirgi kun qo'lda qilinadi. Har gal quyidagilarni bajaradi:
+Dushanbadan shanbagacha har kuni `KETGANLAR_TIME` da (standart 20:00) ishga tushadi, yakshanba dam olish kuni. Oyning 2-sanasidan oxirgi kunidan bir kun oldingacha ishlaydi, 1-sana va oxirgi kun qo'lda qilinadi. Har gal quyidagilarni bajaradi:
 
 1. HolliHop API'dan guruh biriktirishlarini bitta umumiy so'rov bilan oladi. Bot faqat o'qiydi: `Get*` metodlaridan boshqasi taqiqlangan.
 2. **Ketganlarni topadi.** Ketgan deb o'qishi o'tgan oyning 1-sanasidan bugungacha tugagan va bugundan keyin hech qaysi guruhda o'qimaydigan o'quvchi sanaladi. Bunda:
@@ -52,7 +52,7 @@ Bot Google Sheets'da faqat `STAT` varag'iga va oy nomli varaqlarga (`Noyabr2026`
 | `python ketganlar.py requests` | HolliHop'ga yuborilgan so'rovlar soni |
 | `python ketganlar.py ping` | Google jadvalga ulanishni tekshiradi |
 
-Kompyuter yoqilganda avtomatik ishga tushishi uchun `pythonw ketganlar.py run` ni Windows avtoyuklanishiga qo'shing.
+Kompyuter yoqilganda avtomatik ishga tushishi uchun `install_ketganlar_autostart.bat` ni bir marta ishga tushiring (o'chirish: `uninstall_ketganlar_autostart.bat`). Kompyuter 20:00 da o'chiq bo'lsa, bot yoqilganidan keyin shu kunning ishini bajaradi.
 
 ## Xavfsizlik
 

@@ -104,8 +104,9 @@ def sheet_name(d):
 
 
 def is_work_day(d):
-    """Bot oyning 2-sanasidan oxirgi kunidan bir kun oldingacha ishlaydi; 1-sana va oxirgi kun qo'lda."""
-    return 2 <= d.day <= last_day(d) - 1
+    """Dushanbadan shanbagacha, oyning 2-sanasidan oxirgi kunidan bir kun oldingacha.
+    Yakshanba dam olish kuni; 1-sana va oxirgi kun qo'lda qilinadi."""
+    return d.weekday() != 6 and 2 <= d.day <= last_day(d) - 1
 
 
 def to_int(v):
@@ -692,7 +693,20 @@ def seed_prev(path, name, month):
     print(f"{name}: {len(rows)} ta qator → prev_lists[{month}]")
 
 
+def single_instance():
+    """Bot faqat bitta nusxada ishlashi uchun (aks holda xabar ikki marta ketadi)."""
+    import socket
+    lock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        lock.bind(("127.0.0.1", int(os.environ.get("KETGANLAR_LOCK_PORT") or 47821)))
+    except OSError:
+        log.info("Ketganlar boti allaqachon ishlab turibdi, ikkinchi nusxa yopildi")
+        sys.exit(0)
+    return lock
+
+
 def run_forever():
+    _lock = single_instance()  # noqa: F841 (jarayon tugaguncha ochiq turadi)
     hh_time = datetime.strptime(SEND_TIME, "%H:%M").time()
     failures = {}
     log.info("Ketganlar boti ishga tushdi, har kuni %s da", SEND_TIME)
