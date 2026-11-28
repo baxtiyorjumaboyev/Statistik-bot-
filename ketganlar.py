@@ -1,0 +1,758 @@
+"""Ketganlar va Dars boshlaganlar statistikasi (HolliHop → Google Sheets → Telegram).
+
+Har kuni, oyning 2-sanasidan oxirgi kunidan bir kun oldingacha, KETGANLAR_TIME da:
+1. HolliHop'dan guruh biriktirishlarini bitta umumiy so'rov bilan oladi.
+2. Oylik varaqqa (masalan Noyabr2026) yangi ketganlarni qo'shadi, qaytganlarni o'chiradi.
+3. STAT dagi joriy oy blokida Ketganlar va Dars boshlagan ustunlarini yangilaydi, foiz bo'yicha saralaydi.
+4. Blokni rasm qilib Telegram guruhga yuboradi.
+
+audit.db (Audit Agent bazasi) yonida bo'lsa ustozlar undan faqat o'qiladi, bo'lmasa HolliHop'dan olinadi.
+Google Sheets'da faqat oylik varaq va STAT ga yoziladi.
+
+Buyruqlar:
+  python ketganlar.py preview [--xlsx FAYL]   hisoblaydi va ekranga chiqaradi, hech narsa yozmaydi
+  python ketganlar.py once                     hozir bir marta bajaradi (yozadi va yuboradi)
+  python ketganlar.py run                      jadval bo'yicha har kuni ishlaydi
+  python ketganlar.py seed-prev FAYL VARAQ OY  o'tgan oy ro'yxatini xlsx nusxadan bazaga yozadi (OY: 2026-10)
+  python ketganlar.py requests                 API so'rovlari statistikasi
+  python ketganlar.py ping                     Google jadvalga ulanishni tekshiradi
+"""
+import calendar
+import json
+import logging
+import os
+import re
+import sqlite3
+import sys
+import time
+import urllib.parse
+import urllib.request
+import uuid
+from collections import Counter, defaultdict
+from datetime import date, datetime, timedelta
+
+import config
+from hh_api import HHClient, HHError
+
+# ---------- Sozlamalar (.env) ----------
+
+SHEET_ID = os.environ.get("KETGANLAR_SHEET_ID", "")
+SA_FILE = config.BASE_DIR / os.environ.get("KETGANLAR_GOOGLE_SA", "google_sa.json")
+# Apps Script ko'prigi (apps_script/ketganlar.gs): URL berilsa service account o'rniga shu ishlatiladi
+GAS_URL = os.environ.get("KETGANLAR_GAS_URL", "")
+GAS_SECRET = os.environ.get("KETGANLAR_GAS_SECRET", "")
+BOT_TOKEN = os.environ.get("KETGANLAR_BOT_TOKEN", "") or config.TELEGRAM_BOT_TOKEN
+CHAT_ID = os.environ.get("KETGANLAR_CHAT_ID", "") or os.environ.get("ADMIN_ID", "")
+THREAD_ID = os.environ.get("KETGANLAR_THREAD_ID", "")
+# So'rovlar chegaradan oshsa ogohlantirish shu chatga boradi (bo'sh bo'lsa faqat logga yoziladi)
+ADMIN_CHAT_ID = os.environ.get("KETGANLAR_ADMIN_CHAT_ID", "") or os.environ.get("ADMIN_ID", "")
+SEND_TIME = os.environ.get("KETGANLAR_TIME", "20:00")
+# Bitta ishga tushishda HH ga ko'pi bilan shuncha so'rov; oshsa ish to'xtaydi va xabar beriladi
+MAX_REQUESTS = int(os.environ.get("KETGANLAR_MAX_REQUESTS") or 40)
+DRY_RUN = os.environ.get("KETGANLAR_DRY_RUN", "0") == "1"
+EXCLUDE_OFFICES = {"Abutech TEST"}
+HAFTADA_BIR_KUN = "haftada bir kun"
+_HH_HOST = config.HH_DOMAIN.replace("https://", "").replace("http://", "").strip().strip("/")
+PROFILE_URL = f"https://{_HH_HOST if '.' in _HH_HOST else _HH_HOST + '.t8s.ru'}/Profile//{{}}/"
+
+DB_PATH = config.BASE_DIR / "ketganlar.db"
+AUDIT_DB = config.BASE_DIR / "audit.db"
+LOG_PATH = config.BASE_DIR / "ketganlar.log"
+
+MONTHS = ["Yanvar", "Fevral", "Mart", "Aprel", "May", "Iyun",
+          "Iyul", "Avgust", "Sentabr", "Oktabr", "Noyabr", "Dekabr"]
+
+log = logging.getLogger("ketganlar")
+
+
+# ---------- Yordamchilar ----------
+
+def now():
+    return datetime.now(config.TZ)
+
+
+def parse_date(s):
+    return date.fromisoformat(s[:10]) if s else None
+
+
+def fmt(d):
+    return d.strftime("%d.%m.%Y")
+
+
+def norm(s):
+    return re.sub(r"\s+", " ", str(s or "")).strip().lower()
+
+
+def clean(s):
+    return re.sub(r"\s+", " ", str(s or "")).strip()
+
+
+def month_start(d):
+    return d.replace(day=1)
+
+
+def prev_month_start(d):
+    return (d.replace(day=1) - timedelta(days=1)).replace(day=1)
+
+
+def last_day(d):
+    return calendar.monthrange(d.year, d.month)[1]
+
+
+def sheet_name(d):
+    return f"{MONTHS[d.month - 1]}{d.year}"
+
+
+def is_work_day(d):
+    """Bot oyning 2-sanasidan oxirgi kunidan bir kun oldingacha ishlaydi; 1-sana va oxirgi kun qo'lda."""
+    return 2 <= d.day <= last_day(d) - 1
+
+
+def to_int(v):
+    try:
+        return int(float(str(v).replace(",", ".").strip()))
+    except (TypeError, ValueError):
+        return None
+
+
+def to_num(v):
+    try:
+        return float(str(v).replace(",", ".").strip())
+    except (TypeError, ValueError):
+        return 0.0
+
+
+# ---------- Baza ----------
+
+def connect():
+    conn = sqlite3.connect(DB_PATH, timeout=30)
+    conn.row_factory = sqlite3.Row
+    conn.executescript("""
+        CREATE TABLE IF NOT EXISTS raw(key TEXT PRIMARY KEY, json TEXT, fetched_at TEXT);
+        CREATE TABLE IF NOT EXISTS students(client_id INTEGER PRIMARY KEY, profile_id INTEGER, name TEXT);
+        CREATE TABLE IF NOT EXISTS prev_lists(month TEXT, profile_id INTEGER, name TEXT, PRIMARY KEY(month, profile_id));
+        CREATE TABLE IF NOT EXISTS teachers(edunit_id INTEGER PRIMARY KEY, teacher_id INTEGER, teacher_name TEXT);
+        CREATE TABLE IF NOT EXISTS api_log(ts TEXT, method TEXT);
+        CREATE TABLE IF NOT EXISTS runs(day TEXT PRIMARY KEY, ts TEXT, added INTEGER, removed INTEGER, requests INTEGER);
+        CREATE TABLE IF NOT EXISTS changes(ts TEXT, day TEXT, action TEXT, profile_id INTEGER, client_id INTEGER,
+                                           name TEXT, office TEXT, details TEXT);
+    """)
+    return conn
+
+
+def save_raw(conn, key, data):
+    conn.execute("INSERT OR REPLACE INTO raw VALUES(?, ?, ?)",
+                 (key, json.dumps(data, ensure_ascii=False), now().isoformat(timespec="seconds")))
+    conn.commit()
+
+
+def load_raw(conn, key):
+    row = conn.execute("SELECT json FROM raw WHERE key=?", (key,)).fetchone()
+    return json.loads(row[0]) if row else None
+
+
+# ---------- HolliHop (faqat o'qish, so'rovlar sanaladi) ----------
+
+class LimitExceeded(HHError):
+    pass
+
+
+class CountingClient(HHClient):
+    def __init__(self, conn):
+        super().__init__(config.HH_DOMAIN, config.HH_API_KEY)
+        self.conn = conn
+        self.count = 0
+
+    def call(self, method, **params):
+        if self.count >= MAX_REQUESTS:
+            raise LimitExceeded(f"HH so'rovlari bir ishga tushishda {MAX_REQUESTS} tadan oshib ketdi, ish to'xtatildi")
+        self.count += 1
+        self.conn.execute("INSERT INTO api_log VALUES(?, ?)", (now().isoformat(timespec="seconds"), method))
+        self.conn.commit()
+        return super().call(method, **params)
+
+
+def fetch_window(hh, conn, day):
+    """O'tgan oyning 1-sanasidan boshlab hozirgi va kelajakdagi barcha guruh biriktirishlari (bitta umumiy so'rov)."""
+    links = hh.ed_unit_students(edUnitTypes=config.GROUP_TYPES,
+                                dateFrom=prev_month_start(day).isoformat(),
+                                dateTo=(day + timedelta(days=400)).isoformat())
+    links = [l for l in links if l.get("StudentClientId") and l.get("EdUnitOfficeOrCompanyName") not in EXCLUDE_OFFICES]
+    save_raw(conn, "window", {"day": day.isoformat(), "links": links})
+    return links
+
+
+def studied_before(hh, conn, start):
+    """`start` sanasidan oldin biror guruhda o'qigan o'quvchilar (ClientId). Oyiga bir marta olinadi, faqat ID saqlanadi."""
+    key = f"studied_before:{start.isoformat()}"
+    ids = load_raw(conn, key)
+    if ids is None:
+        links = hh.ed_unit_students(edUnitTypes=config.GROUP_TYPES, dateFrom="2000-01-01",
+                                    dateTo=(start - timedelta(days=1)).isoformat())
+        ids = sorted({l["StudentClientId"] for l in links
+                      if l.get("StudentClientId") and parse_date(l.get("BeginDate")) and parse_date(l["BeginDate"]) < start})
+        save_raw(conn, key, ids)
+    return set(ids)
+
+
+def profile_of(hh, conn, client_id):
+    """ClientId → HH profil raqami (jadvaldagi ID). Bazada bo'lmasa bitta so'rov."""
+    row = conn.execute("SELECT profile_id FROM students WHERE client_id=?", (client_id,)).fetchone()
+    if row:
+        return row[0]
+    students = hh.call("GetStudents", clientId=client_id).get("Students") or []
+    if not students:
+        return None
+    s = students[0]
+    conn.execute("INSERT OR REPLACE INTO students VALUES(?, ?, ?)",
+                 (client_id, s.get("Id"), clean(" ".join(filter(None, [s.get("LastName"), s.get("FirstName"), s.get("MiddleName")])))))
+    conn.commit()
+    return s.get("Id")
+
+
+def teacher_of(hh, conn, edunit_id):
+    """Guruh ustozi: avval Audit Agent bazasidan (faqat o'qish), bo'lmasa HH dan bitta so'rov."""
+    row = conn.execute("SELECT teacher_id, teacher_name FROM teachers WHERE edunit_id=?", (edunit_id,)).fetchone()
+    if row:
+        return row[0], row[1]
+    tid, tname = None, ""
+    if AUDIT_DB.exists():
+        a = sqlite3.connect(f"file:{AUDIT_DB.as_posix()}?mode=ro", uri=True, timeout=30)
+        try:
+            g = a.execute("SELECT current_teachers, teacher_ids, teacher_names FROM groups WHERE id=?", (edunit_id,)).fetchone()
+        finally:
+            a.close()
+        if g:
+            ids = json.loads(g[0] or "[]") or json.loads(g[1] or "[]")
+            names = json.loads(g[2] or "{}")
+            if ids:
+                tid = ids[0]
+                tname = names.get(str(tid), "")
+    if tid is None:
+        units = hh.call("GetEdUnits", id=edunit_id, types=config.GROUP_TYPES).get("EdUnits") or []
+        items = units[0].get("ScheduleItems") or [] if units else []
+        items = sorted(items, key=lambda i: i.get("BeginDate") or "")
+        for item in reversed(items):
+            if item.get("TeacherIds"):
+                tid = item["TeacherIds"][0]
+                tname = (item.get("Teachers") or [""])[0]
+                break
+    if tid is not None:
+        conn.execute("INSERT OR REPLACE INTO teachers VALUES(?, ?, ?)", (edunit_id, tid, clean(tname)))
+        conn.commit()
+    return tid, clean(tname)
+
+
+# ---------- Hisoblash ----------
+
+def is_open(link, day):
+    """Biriktirish shu kuni yoki undan keyin davom etadimi (filtrdagi «Интервал» chap katagi = bugun)."""
+    end = parse_date(link.get("EndDate"))
+    return end is None or end >= day
+
+
+def leavers(links, day):
+    """O'tgan oyning 1-sanasidan bugungacha o'qishi tugagan va bugundan boshlab hech qaysi guruhda o'qimaydiganlar."""
+    by = defaultdict(list)
+    for l in links:
+        by[l["StudentClientId"]].append(l)
+    start = prev_month_start(day)
+    result = {}
+    for cid, ls in by.items():
+        if any(is_open(l, day) for l in ls):
+            continue
+        ended = [l for l in ls if parse_date(l.get("EndDate")) and start <= parse_date(l["EndDate"]) < day]
+        if ended:
+            result[cid] = max(ended, key=lambda l: l["EndDate"])
+    return result
+
+
+def closed_groups(links, day):
+    """Hech kim o'qishda davom etmayotgan (to'liq tugagan) guruhlar: ularning o'quvchilari bitiruvchi, ketgan emas."""
+    alive = {l["EdUnitId"] for l in links if is_open(l, day)}
+    return {l["EdUnitId"] for l in links} - alive
+
+
+def returned_ids(links, day):
+    """Bugun yoki keyin davom etadigan faol (Normal) guruhi bor o'quvchilar."""
+    return {l["StudentClientId"] for l in links if l.get("Status") == "Normal" and is_open(l, day)}
+
+
+def started(links, day, before):
+    """Oy boshidan bugungacha guruhga qo'shilgan va undan oldin hech qachon o'qimagan o'quvchilar, filial bo'yicha."""
+    first = month_start(day)
+    by = defaultdict(list)
+    for l in links:
+        b = parse_date(l.get("BeginDate"))
+        if b and first <= b <= day:
+            by[l["StudentClientId"]].append(l)
+    earlier = before | {l["StudentClientId"] for l in links
+                        if parse_date(l.get("BeginDate")) and parse_date(l["BeginDate"]) < first}
+    counts = Counter()
+    for cid, ls in by.items():
+        if cid not in earlier:
+            counts[min(ls, key=lambda l: l["BeginDate"])["EdUnitOfficeOrCompanyName"]] += 1
+    return counts
+
+
+# ---------- Google Sheets ----------
+
+class Sheets:
+    SCOPES = ["https://www.googleapis.com/auth/spreadsheets", "https://www.googleapis.com/auth/drive.readonly"]
+
+    def __init__(self):
+        from google.auth.transport.requests import AuthorizedSession
+        from google.oauth2 import service_account
+        if not SA_FILE.exists():
+            raise RuntimeError(f"Google service account fayli topilmadi: {SA_FILE.name}")
+        creds = service_account.Credentials.from_service_account_file(str(SA_FILE), scopes=self.SCOPES)
+        self.s = AuthorizedSession(creds)
+        self.base = f"https://sheets.googleapis.com/v4/spreadsheets/{SHEET_ID}"
+        self._ids = None
+
+    def _check(self, r):
+        if r.status_code >= 400:
+            raise RuntimeError(f"Google Sheets: HTTP {r.status_code} {r.text[:300]}")
+        return r
+
+    def sheet_ids(self):
+        if self._ids is None:
+            r = self._check(self.s.get(self.base, params={"fields": "sheets.properties(sheetId,title)"}))
+            self._ids = {p["properties"]["title"]: p["properties"]["sheetId"] for p in r.json()["sheets"]}
+        return self._ids
+
+    def get(self, rng):
+        r = self._check(self.s.get(f"{self.base}/values/{urllib.parse.quote(rng)}",
+                                   params={"valueRenderOption": "FORMATTED_VALUE"}))
+        return r.json().get("values", [])
+
+    def update(self, data):
+        """data: [(diapazon, qiymatlar, matnmi)]. RAW: sana matn bo'lib qoladi, raqamlar raqam."""
+        body = {"valueInputOption": "RAW", "data": [{"range": rng, "values": vals} for rng, vals, _ in data]}
+        self._check(self.s.post(f"{self.base}/values:batchUpdate", json=body))
+
+    def batch(self, requests):
+        if requests:
+            self._check(self.s.post(f"{self.base}:batchUpdate", json={"requests": requests}))
+
+    def delete_rows(self, name, rows):
+        sid = self.sheet_ids()[name]
+        self.batch([{"deleteDimension": {"range": {"sheetId": sid, "dimension": "ROWS", "startIndex": r - 1, "endIndex": r}}}
+                    for r in sorted(rows, reverse=True)])
+
+    def sort_stat(self, first, last):
+        """STAT M:Z qatorlarini Q (Ketganlar foizi) bo'yicha o'sish tartibida saralaydi."""
+        self.batch([{"sortRange": {"range": {"sheetId": self.sheet_ids()["STAT"], "startRowIndex": first - 1,
+                                             "endRowIndex": last, "startColumnIndex": 12, "endColumnIndex": 26},
+                                   "sortSpecs": [{"dimensionIndex": 16, "sortOrder": "ASCENDING"}]}}])
+
+    def stat_pdf(self, rng):
+        params = dict(PDF_PARAMS, gid=self.sheet_ids()["STAT"], range=rng)
+        r = self._check(self.s.get(f"https://docs.google.com/spreadsheets/d/{SHEET_ID}/export", params=params))
+        return r.content
+
+
+PDF_PARAMS = {"format": "pdf", "portrait": "false", "fitw": "true", "gridlines": "false", "printtitle": "false",
+              "sheetnames": "false", "pagenum": "UNDEFINED", "top_margin": "0.2", "bottom_margin": "0.2",
+              "left_margin": "0.2", "right_margin": "0.2"}
+
+
+class GasSheets:
+    """Jadval ichidagi Apps Script ko'prigi orqali (apps_script/ketganlar.gs). Skript o'zi ham faqat
+    oylik varaqlar va STAT ga ruxsat beradi."""
+
+    def __init__(self):
+        if not GAS_URL or not GAS_SECRET:
+            raise RuntimeError("KETGANLAR_GAS_URL yoki KETGANLAR_GAS_SECRET sozlanmagan")
+
+    def _call(self, action, **payload):
+        body = json.dumps({"secret": GAS_SECRET, "action": action, **payload}).encode("utf-8")
+        req = urllib.request.Request(GAS_URL, data=body, headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=180) as resp:
+            text = resp.read().decode("utf-8")
+        try:
+            out = json.loads(text)
+        except json.JSONDecodeError:
+            raise RuntimeError(f"Apps Script javobi JSON emas (deploy sozlamasini tekshiring): {text[:200]}")
+        if not out.get("ok"):
+            raise RuntimeError(f"Apps Script: {out.get('error')}")
+        return out.get("result")
+
+    def ping(self):
+        return self._call("ping")
+
+    def get(self, rng):
+        rows = self._call("get", range=rng) or []
+        while rows and not any(str(c).strip() for c in rows[-1]):
+            rows.pop()
+        return [[str(c) for c in r] for r in rows]
+
+    def update(self, data):
+        self._call("update", data=[{"range": rng, "values": vals, "text": bool(text)} for rng, vals, text in data])
+
+    def delete_rows(self, name, rows):
+        if rows:
+            self._call("deleteRows", sheet=name, rows=sorted(rows, reverse=True))
+
+    def sort_stat(self, first, last):
+        self._call("sort", range=f"M{first}:Z{last}", column=17)
+
+    def stat_pdf(self, rng):
+        import base64
+        return base64.b64decode(self._call("pdf", params=dict(PDF_PARAMS, range=rng)))
+
+
+def open_sheets():
+    return GasSheets() if GAS_URL else Sheets()
+
+
+class XlsxSheets:
+    """Faqat o'qish: Google'ga ulanmasdan, yuklab olingan xlsx nusxa bilan sinab ko'rish uchun."""
+
+    def __init__(self, path):
+        import openpyxl
+        self.wb = openpyxl.load_workbook(path)
+
+    def get(self, rng):
+        name, cells = rng.split("!")
+        ws = self.wb[name]
+        m = re.match(r"([A-Z]+)(\d*):([A-Z]+)(\d*)", cells)
+        from openpyxl.utils import column_index_from_string as ci
+        c1, r1, c2, r2 = ci(m[1]), int(m[2] or 1), ci(m[3]), int(m[4] or ws.max_row)
+        out = []
+        for row in ws.iter_rows(min_row=r1, max_row=r2, min_col=c1, max_col=c2, values_only=True):
+            out.append(["" if v is None else (str(int(v)) if isinstance(v, float) and v.is_integer() else str(v)) for v in row])
+        while out and not any(out[-1]):
+            out.pop()
+        return out
+
+
+def read_month_sheet(sh, name):
+    """Oylik varaq: A..I ustunlari. Qaytaradi: [(qator raqami, qiymatlar)]."""
+    rows = sh.get(f"{name}!A2:O")
+    return [(i + 2, r + [""] * (15 - len(r))) for i, r in enumerate(rows) if any(c.strip() for c in r[:4])]
+
+
+def find_stat_block(sh, day):
+    """STAT varag'ida joriy oy bloki: sarlavhasida «1-<Oy> holati» bo'lgan qator."""
+    rows = sh.get("STAT!M1:Z1200")
+    key = f"1-{MONTHS[day.month - 1].lower()}"
+    for i, r in enumerate(rows):
+        cell = norm(r[2]) if len(r) > 2 else ""
+        if key in cell and "holati" in cell:
+            head = i + 1
+            data = []
+            j = i + 2
+            while j < len(rows) and len(rows[j]) > 1 and rows[j][1].strip() and to_int(rows[j][0]) is not None:
+                data.append((j + 1, rows[j] + [""] * (14 - len(rows[j]))))
+                j += 1
+            if not data:
+                break
+            return head, data
+    raise RuntimeError(f"STAT varag'ida «1-{MONTHS[day.month - 1]} holati» bloki topilmadi")
+
+
+# ---------- Asosiy ish ----------
+
+def build_plan(hh, conn, sh, day, lookup=True):
+    """lookup=False: har bir o'quvchi uchun alohida so'rov yuborilmaydi (faqat ko'rib chiqish uchun)."""
+    name = sheet_name(day)
+    links = fetch_window(hh, conn, day)
+    rows = read_month_sheet(sh, name)
+    in_sheet_ids = {to_int(r[2]) for _, r in rows if to_int(r[2])}
+    in_sheet_names = {norm(r[1]) for _, r in rows}
+
+    prev_month = prev_month_start(day).strftime("%Y-%m")
+    prev = conn.execute("SELECT profile_id, name FROM prev_lists WHERE month=?", (prev_month,)).fetchall()
+    if not prev:
+        raise RuntimeError(f"O'tgan oy ({prev_month}) ro'yxati bazada yo'q: avval seed-prev bilan yuklang")
+    prev_ids = {p[0] for p in prev}
+    prev_names = {p[1] for p in prev}
+
+    # 1) Yangi ketganlar: jadvalda ham, o'tgan oy ro'yxatida ham yo'qlar
+    closed = closed_groups(links, day)
+    # Bot shu oy oldin qo'shgan, keyin jadvaldan qo'lda o'chirilganlar qayta qo'shilmaydi
+    month_from = month_start(day).isoformat()
+    dismissed = {r[0] for r in conn.execute(
+        "SELECT client_id FROM changes WHERE action='ketdi' AND day>=?", (month_from,))}
+    new_rows = []
+    pending = [(cid, link) for cid, link in sorted(leavers(links, day).items(), key=lambda x: x[1]["EndDate"])
+               if norm(link.get("StudentName")) not in in_sheet_names | prev_names  # ism bo'yicha bor: so'rov yo'q
+               and link["EdUnitId"] not in closed and cid not in dismissed]  # guruhi bilan tugatganlar (bitiruvchilar) sanalmaydi
+    if lookup and len(pending) > MAX_REQUESTS // 2:
+        raise LimitExceeded(f"{len(pending)} ta yangi ketgan chiqdi: har biri uchun profil so'rovi kerak, "
+                            f"bu odatdagidan ko'p. Avval preview bilan tekshiring")
+    for cid, link in pending:
+        if lookup:
+            pid = profile_of(hh, conn, cid)
+            if pid is None or pid in in_sheet_ids or pid in prev_ids:
+                continue
+            tid, tname = teacher_of(hh, conn, link["EdUnitId"])
+        else:
+            row = conn.execute("SELECT profile_id FROM students WHERE client_id=?", (cid,)).fetchone()
+            pid = row[0] if row else f"?{cid}"
+            tid, tname = None, "?"
+        discipline = clean(link.get("EdUnitDiscipline"))
+        new_rows.append({
+            "client_id": cid, "profile_id": pid, "office": link.get("EdUnitOfficeOrCompanyName") or "",
+            "values": [fmt(day), clean(link.get("StudentName")), pid, link.get("EdUnitOfficeOrCompanyName") or "",
+                       tname, "" if norm(discipline) == HAFTADA_BIR_KUN else discipline,
+                       tid if tid is not None else "", PROFILE_URL.format(pid), ""],
+            "group": link.get("EdUnitName") or "", "end": link["EndDate"][:10],
+        })
+
+    # 2) Qaytganlar: jadvaldagi o'quvchi yana faol guruhda
+    active = returned_ids(links, day)
+    by_name = defaultdict(set)
+    for l in links:
+        by_name[norm(l.get("StudentName"))].add(l["StudentClientId"])
+    remove = []
+    for row_no, r in rows:
+        pid = to_int(r[2])
+        if pid is None:
+            continue
+        candidates = by_name.get(norm(r[1]), set()) & active
+        for cid in candidates:
+            # Faqat o'chirishdan oldin aniq tekshiriladi: ism bir xil boshqa o'quvchi bo'lishi mumkin
+            if (profile_of(hh, conn, cid) if lookup else pid) == pid:
+                remove.append({"row": row_no, "profile_id": pid, "client_id": cid, "name": r[1], "office": r[3],
+                               "groups": ", ".join(sorted({l.get("EdUnitName") or "" for l in links
+                                                           if l["StudentClientId"] == cid and is_open(l, day)}))})
+                break
+
+    # 3) Dars boshlaganlar
+    before = studied_before(hh, conn, month_start(day))
+    starts = started(links, day, before)
+
+    # 4) STAT: Ketganlar = oylik varaqdagi filial qatorlari − Hisobga olinmasin (R) − Muzlatganlar (S)
+    removed_rows = {x["row"] for x in remove}
+    per_office = Counter(r[3].strip() for row_no, r in rows if row_no not in removed_rows)
+    per_office.update(x["office"] for x in new_rows)
+    head, block = find_stat_block(sh, day)
+    stat = []
+    for row_no, r in block:
+        office = r[1].strip()
+        ketgan = per_office.get(office, 0) - int(to_num(r[5])) - int(to_num(r[6]))
+        stat.append({"row": row_no, "office": office, "aktiv": to_num(r[2]), "old_p": r[3], "old_u": r[8],
+                     "ketgan": ketgan, "boshlagan": starts.get(office, 0)})
+    unknown = sorted(set(per_office) - {s["office"] for s in stat})
+    return {"day": day, "sheet": name, "new": new_rows, "remove": remove, "stat_head": head, "stat": stat,
+            "unknown_offices": unknown, "requests": hh.count}
+
+
+def print_plan(p):
+    print(f"\n=== {fmt(p['day'])} | varaq: {p['sheet']} | HH so'rovlari: {p['requests']} ===")
+    print(f"\nYangi ketganlar ({len(p['new'])}):")
+    for x in p["new"]:
+        v = x["values"]
+        print(f"  + {v[1]} | ID {v[2]} | {v[3]} | {x['group']} | tugagan {x['end']} | ustoz: {v[4] or '—'} | toifa: {v[5] or '—'}")
+    print(f"\nQaytganlar, o'chiriladi ({len(p['remove'])}):")
+    for x in p["remove"]:
+        print(f"  - {x['row']}-qator: {x['name']} | ID {x['profile_id']} | {x['office']} | hozir: {x['groups']}")
+    print(f"\nSTAT ({p['stat_head']}-qator bloki):")
+    print(f"  {'Filial':11} {'Aktiv':>6} {'Ketgan':>12} {'Foiz':>7} {'Boshlagan':>14}")
+    for s in sorted(p["stat"], key=lambda s: s["ketgan"] / s["aktiv"] if s["aktiv"] else 0):
+        foiz = f"{s['ketgan'] / s['aktiv'] * 100:.2f}%" if s["aktiv"] else "—"
+        print(f"  {s['office']:11} {s['aktiv']:6.0f} {s['old_p'] or '—':>5} → {s['ketgan']:<4} {foiz:>7} "
+              f"{s['old_u'] or '—':>6} → {s['boshlagan']}")
+    if p["unknown_offices"]:
+        print(f"\nDiqqat: STAT da yo'q filiallar: {', '.join(p['unknown_offices'])}")
+
+
+def apply_plan(conn, sh, p):
+    name = p["sheet"]
+    stamp = now().isoformat(timespec="seconds")
+    day = p["day"].isoformat()
+    # Zaxira: o'chiriladigan qatorlar (A:O to'liq) va STAT blokining eski holati bazaga yoziladi
+    backup = {"rows": {x["row"]: sh.get(f"{name}!A{x['row']}:O{x['row']}") for x in p["remove"]},
+              "stat": sh.get(f"STAT!M{p['stat_head']}:Z{max(s['row'] for s in p['stat']) + 3}")}
+    save_raw(conn, f"backup:{stamp}", backup)
+    # Qaytganlarni pastdan yuqoriga o'chirish (qator raqamlari surilmasligi uchun)
+    sh.delete_rows(name, [x["row"] for x in p["remove"]])
+    for x in p["remove"]:
+        conn.execute("INSERT INTO changes VALUES(?, ?, 'qaytdi', ?, ?, ?, ?, ?)",
+                     (stamp, day, x["profile_id"], x["client_id"], x["name"], x["office"], x["groups"]))
+    if p["new"]:
+        last = len(sh.get(f"{name}!A1:A")) + 1
+        end = last + len(p["new"]) - 1
+        # Sana (A) mavjud qatorlardagidek matn bo'lib yoziladi, qolgani (ID raqam) o'z holicha
+        sh.update([(f"{name}!A{last}:A{end}", [x["values"][:1] for x in p["new"]], True),
+                   (f"{name}!B{last}:I{end}", [x["values"][1:] for x in p["new"]], False)])
+        for x in p["new"]:
+            conn.execute("INSERT INTO changes VALUES(?, ?, 'ketdi', ?, ?, ?, ?, ?)",
+                         (stamp, day, x["profile_id"], x["client_id"], x["values"][1], x["office"], x["group"]))
+    data = [(f"STAT!M{p['stat_head']}", [[fmt(p["day"])]], True)]
+    for s in p["stat"]:
+        data.append((f"STAT!P{s['row']}", [[s["ketgan"]]], False))
+        data.append((f"STAT!U{s['row']}", [[s["boshlagan"]]], False))
+    sh.update(data)
+    # Qatorlarni Ketganlar foizi (Q) bo'yicha o'sish tartibida saralash; qator butunligicha ko'chadi
+    rows = [s["row"] for s in p["stat"]]
+    sh.sort_stat(min(rows), max(rows))
+    conn.commit()
+
+
+def screenshot(sh, p):
+    import pymupdf
+    rows = [s["row"] for s in p["stat"]]
+    pdf = sh.stat_pdf(f"M{p['stat_head']}:Z{max(rows) + 3}")
+    doc = pymupdf.open(stream=pdf, filetype="pdf")
+    page = doc[0]
+    box = None
+    for _, rect in page.get_bboxlog():
+        r = pymupdf.Rect(rect)
+        if r.is_empty or r.width >= page.rect.width * 0.99:
+            continue
+        box = r if box is None else box | r
+    clip = (box + (-6, -6, 6, 6)) & page.rect if box else page.rect
+    png = page.get_pixmap(matrix=pymupdf.Matrix(3, 3), clip=clip).tobytes("png")
+    (config.BASE_DIR / "ketganlar_stat.png").write_bytes(png)
+    return png
+
+
+def tg(method, fields, files=None):
+    boundary = uuid.uuid4().hex
+    body = b""
+    for k, v in fields.items():
+        body += f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode()
+    for k, (fname, data, ctype) in (files or {}).items():
+        body += (f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"; filename="{fname}"\r\n'
+                 f"Content-Type: {ctype}\r\n\r\n").encode() + data + b"\r\n"
+    body += f"--{boundary}--\r\n".encode()
+    req = urllib.request.Request(f"https://api.telegram.org/bot{BOT_TOKEN}/{method}", data=body,
+                                 headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def send_photo(png, caption):
+    if not BOT_TOKEN or not CHAT_ID:
+        raise RuntimeError("KETGANLAR_BOT_TOKEN yoki KETGANLAR_CHAT_ID sozlanmagan")
+    fields = {"chat_id": CHAT_ID, "caption": caption}
+    if THREAD_ID:
+        fields["message_thread_id"] = THREAD_ID
+    tg("sendPhoto", fields, {"photo": ("statistika.png", png, "image/png")})
+
+
+def warn_admin(text):
+    log.warning(text)
+    if ADMIN_CHAT_ID and BOT_TOKEN and not DRY_RUN:
+        try:
+            tg("sendMessage", {"chat_id": ADMIN_CHAT_ID, "text": text})
+        except Exception:
+            log.exception("Ogohlantirishni yuborib bo'lmadi")
+
+
+def job(day, dry=False):
+    conn = connect()
+    hh = CountingClient(conn)
+    try:
+        sh = open_sheets()
+        p = build_plan(hh, conn, sh, day)
+        print_plan(p)
+        if dry or DRY_RUN:
+            print("\n(DRY_RUN: jadvalga yozilmadi, Telegramga yuborilmadi)")
+            return p
+        apply_plan(conn, sh, p)
+        png = screenshot(sh, p)
+        send_photo(png, f"Ketganlar va dars boshlaganlar, {fmt(day)}")
+        conn.execute("INSERT OR REPLACE INTO runs VALUES(?, ?, ?, ?, ?)",
+                     (day.isoformat(), now().isoformat(timespec="seconds"), len(p["new"]), len(p["remove"]), hh.count))
+        conn.commit()
+        log.info("%s: +%d ketgan, -%d qaytgan, HH so'rovlari: %d", day, len(p["new"]), len(p["remove"]), hh.count)
+        return p
+    except LimitExceeded as e:
+        warn_admin(f"Ketganlar boti: {e}. Sabab tekshirilmaguncha bot qayta urinmaydi.")
+        raise
+    finally:
+        conn.close()
+
+
+def preview(day, xlsx=None):
+    conn = connect()
+    hh = CountingClient(conn)
+    try:
+        sh = XlsxSheets(xlsx) if xlsx else open_sheets()
+        p = build_plan(hh, conn, sh, day, lookup=False)
+        print_plan(p)
+        print("\n(PREVIEW: hech narsa yozilmadi va yuborilmadi; ID va ustoz faqat haqiqiy ishga tushishda olinadi)")
+    finally:
+        conn.close()
+
+
+def seed_prev(path, name, month):
+    """O'tgan oy ro'yxatini (faqat ID va ism) bazaga yozadi. Google'ga ulanmaydi."""
+    sh = XlsxSheets(path)
+    rows = read_month_sheet(sh, name)
+    conn = connect()
+    conn.execute("DELETE FROM prev_lists WHERE month=?", (month,))
+    conn.executemany("INSERT OR IGNORE INTO prev_lists VALUES(?, ?, ?)",
+                     [(month, to_int(r[2]), norm(r[1])) for _, r in rows if to_int(r[2])])
+    conn.commit()
+    print(f"{name}: {len(rows)} ta qator → prev_lists[{month}]")
+
+
+def run_forever():
+    hh_time = datetime.strptime(SEND_TIME, "%H:%M").time()
+    failures = {}
+    log.info("Ketganlar boti ishga tushdi, har kuni %s da", SEND_TIME)
+    while True:
+        t = now()
+        d = t.date()
+        if is_work_day(d) and t.time() >= hh_time:
+            conn = connect()
+            done = conn.execute("SELECT 1 FROM runs WHERE day=?", (d.isoformat(),)).fetchone()
+            conn.close()
+            tries = failures.get(d, 0)
+            if not done and tries < 3:
+                try:
+                    job(d)
+                except LimitExceeded:
+                    failures[d] = 3
+                except Exception:
+                    failures[d] = tries + 1
+                    log.exception("Ketganlar ishi bajarilmadi (%d-urinish)", tries + 1)
+                    if failures[d] >= 3:
+                        warn_admin(f"Ketganlar boti {fmt(d)} kuni 3 marta urinib ham ishlamadi, logni tekshiring.")
+                    time.sleep(600)
+                    continue
+        time.sleep(60)
+
+
+def setup_logging():
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+                        handlers=[logging.FileHandler(LOG_PATH, encoding="utf-8"), logging.StreamHandler()])
+
+
+def main():
+    for _s in (sys.stdout, sys.stderr):
+        try:
+            _s.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+    setup_logging()
+    args = sys.argv[1:]
+    cmd = args[0] if args else "preview"
+    if cmd == "preview":
+        xlsx = args[args.index("--xlsx") + 1] if "--xlsx" in args else None
+        day = date.fromisoformat(args[args.index("--day") + 1]) if "--day" in args else now().date()
+        preview(day, xlsx)
+    elif cmd == "once":
+        job(now().date(), dry="--dry" in args)
+    elif cmd == "run":
+        run_forever()
+    elif cmd == "seed-prev":
+        seed_prev(args[1], args[2], args[3])
+    elif cmd == "ping":
+        sh = open_sheets()
+        print("Ulanish bor:", sh.ping() if isinstance(sh, GasSheets) else list(sh.sheet_ids()))
+    elif cmd == "requests":
+        conn = connect()
+        for d, n in conn.execute("SELECT substr(ts,1,10), count(*) FROM api_log GROUP BY 1 ORDER BY 1 DESC LIMIT 14"):
+            print(d, n)
+    else:
+        print(__doc__)
+
+
+if __name__ == "__main__":
+    main()

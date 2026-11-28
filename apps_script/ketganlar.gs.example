@@ -1,0 +1,92 @@
+/**
+ * Ketganlar boti uchun ko'prik.
+ * Kompyuterdagi bot shu skript orqali jadvalga yozadi.
+ * Faqat oylik varaqlar (masalan Noyabr2026) va STAT bilan ishlaydi, boshqa varaqlarga ruxsat yo'q.
+ * Maxfiy kalit (SECRET) botdagi .env bilan bir xil bo'lishi kerak. Uni hech kimga bermang.
+ */
+const SECRET = 'BU_YERGA_.env_DAGI_KETGANLAR_GAS_SECRET';
+const MONTH_SHEET = /^(Yanvar|Fevral|Mart|Aprel|May|Iyun|Iyul|Avgust|Sentabr|Oktabr|Noyabr|Dekabr)\d{4}$/;
+
+function allowed_(name) {
+  return name === 'STAT' || MONTH_SHEET.test(name);
+}
+
+function sheet_(name) {
+  if (!allowed_(name)) throw new Error("Bu varaqqa ruxsat yo'q: " + name);
+  const sh = SpreadsheetApp.getActive().getSheetByName(name);
+  if (!sh) throw new Error('Varaq topilmadi: ' + name);
+  return sh;
+}
+
+function split_(range) {
+  const i = range.lastIndexOf('!');
+  return [range.slice(0, i).replace(/^'|'$/g, ''), range.slice(i + 1)];
+}
+
+function doPost(e) {
+  let out;
+  try {
+    const req = JSON.parse(e.postData.contents);
+    if (req.secret !== SECRET) throw new Error("Kalit noto'g'ri");
+    out = { ok: true, result: handle_(req) };
+  } catch (err) {
+    out = { ok: false, error: String((err && err.message) || err) };
+  }
+  return ContentService.createTextOutput(JSON.stringify(out)).setMimeType(ContentService.MimeType.JSON);
+}
+
+function handle_(req) {
+  const ss = SpreadsheetApp.getActive();
+  switch (req.action) {
+    case 'ping':
+      return ss.getName();
+
+    case 'get': {
+      const [name, a1] = split_(req.range);
+      return sheet_(name).getRange(a1).getDisplayValues();
+    }
+
+    case 'update': {
+      req.data.forEach(function (d) {
+        const [name, a1] = split_(d.range);
+        const range = sheet_(name).getRange(a1);
+        if (d.text) range.setNumberFormat('@');
+        range.setValues(d.values);
+      });
+      SpreadsheetApp.flush();
+      return true;
+    }
+
+    case 'deleteRows': {
+      const sh = sheet_(req.sheet);
+      req.rows.slice().sort(function (a, b) { return b - a; }).forEach(function (r) { sh.deleteRow(r); });
+      SpreadsheetApp.flush();
+      return true;
+    }
+
+    case 'sort': {
+      SpreadsheetApp.flush();
+      sheet_('STAT').getRange(req.range).sort({ column: req.column, ascending: true });
+      SpreadsheetApp.flush();
+      return true;
+    }
+
+    case 'pdf': {
+      const params = Object.assign({}, req.params, { gid: sheet_('STAT').getSheetId() });
+      const query = Object.keys(params).map(function (k) { return k + '=' + encodeURIComponent(params[k]); }).join('&');
+      const url = 'https://docs.google.com/spreadsheets/d/' + ss.getId() + '/export?' + query;
+      const resp = UrlFetchApp.fetch(url, {
+        headers: { Authorization: 'Bearer ' + ScriptApp.getOAuthToken() },
+        muteHttpExceptions: true
+      });
+      if (resp.getResponseCode() !== 200) throw new Error('PDF: HTTP ' + resp.getResponseCode());
+      return Utilities.base64Encode(resp.getBlob().getBytes());
+    }
+  }
+  throw new Error("Noma'lum amal: " + req.action);
+}
+
+// Hech qachon chaqirilmaydi: Google rasm (PDF) olish uchun Drive ruxsatini so'rashi uchun kerak.
+function driveScope_() {
+  DriveApp.getRootFolder();
+}

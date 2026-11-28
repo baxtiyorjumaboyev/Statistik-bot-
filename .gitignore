@@ -1,0 +1,15 @@
+# Maxfiy sozlamalar va kalitlar
+.env
+google_sa*.json
+apps_script/ketganlar.gs
+
+# Ma'lumotlar (o'quvchilar ma'lumoti faqat shu kompyuterda qoladi)
+*.db
+*.db-journal
+*.log
+*.png
+*.xlsx
+*.pdf
+
+__pycache__/
+*.pyc
