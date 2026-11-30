@@ -10,7 +10,7 @@ Dushanbadan shanbagacha har kuni `KETGANLAR_TIME` da (standart 20:00) ishga tush
 2. **Ketganlarni topadi.** Ketgan deb o'qishi o'tgan oyning 1-sanasidan bugungacha tugagan va bugundan keyin hech qaysi guruhda o'qimaydigan o'quvchi sanaladi. Bunda:
    - butun guruhi bilan kursni tugatganlar (bitiruvchilar) sanalmaydi;
    - o'tgan oy ro'yxatida bor o'quvchilar ham sanalmaydi.
-3. Yangi ketganlarni oylik varaqqa (masalan `Noyabr2026`) qo'shadi. Yoziladigan ma'lumotlar: sana, ism, HH ID, filial, ustoz, yosh toifasi (guruhdan olinadi), ustoz ID va profil havolasi.
+3. Yangi ketganlarni oylik varaqqa (masalan `Noyabr2026`) qo'shadi. Yoziladigan ma'lumotlar: sana, ism, HH ID, filial, ustoz (o'quvchi ketgan kundagi), yosh toifasi (guruhdan olinadi), ustoz ID va profil havolasi.
 4. Oylik varaqdagi o'quvchi yana faol guruhga qaytgan bo'lsa, uning qatorini o'chiradi. O'chirishdan oldin HH ID tekshiriladi va qator bazaga zaxira qilinadi.
 5. Bot qo'shgan qatorni kimdir qo'lda o'chirsa, uni qayta qo'shmaydi.
 6. STAT jadvalidagi joriy oy blokini yangilaydi:
@@ -49,10 +49,22 @@ Bot Google Sheets'da faqat `STAT` varag'iga va oy nomli varaqlarga (`Noyabr2026`
 | `python ketganlar.py preview [--day YYYY-MM-DD]` | Hisoblab ekranga chiqaradi, hech narsa yozmaydi |
 | `python ketganlar.py once [--dry]` | Hozir bir marta bajaradi: jadvalga yozadi va Telegramga yuboradi |
 | `python ketganlar.py run` | Doimiy ishlaydi va har kuni belgilangan vaqtda bajaradi |
+| `python ketganlar.py wake` | Task Scheduler uchun: vaqtini kutib, kunning ishini bajaradi |
 | `python ketganlar.py requests` | HolliHop'ga yuborilgan so'rovlar soni |
 | `python ketganlar.py ping` | Google jadvalga ulanishni tekshiradi |
 
-Kompyuter yoqilganda avtomatik ishga tushishi uchun `install_ketganlar_autostart.bat` ni bir marta ishga tushiring (o'chirish: `uninstall_ketganlar_autostart.bat`). Kompyuter 20:00 da o'chiq bo'lsa, bot yoqilganidan keyin shu kunning ishini bajaradi.
+Kompyuter yoqilganda avtomatik ishga tushishi uchun `install_ketganlar_autostart.bat` ni bir marta ishga tushiring (o'chirish: `uninstall_ketganlar_autostart.bat`). Kompyuter uxlab qolmasligi uchun Windows Task Scheduler'da vazifa yarating (PowerShell, bir marta):
+
+```powershell
+$dir = "C:\yo'l\Statistik-bot"
+$a = New-ScheduledTaskAction -Execute "pythonw.exe" -Argument "`"$dir\ketganlar.py`" wake" -WorkingDirectory $dir
+$t = New-ScheduledTaskTrigger -Weekly -DaysOfWeek Monday,Tuesday,Wednesday,Thursday,Friday,Saturday -At "19:58"
+$s = New-ScheduledTaskSettingsSet -WakeToRun -StartWhenAvailable -MultipleInstances IgnoreNew
+Register-ScheduledTask -TaskName "Ketganlar bot" -Action $a -Trigger $t -Settings $s
+powercfg /setacvalueindex SCHEME_CURRENT SUB_SLEEP BD3B718A-0680-4D9D-8AB2-E1D2B4AC806D 1; powercfg /setactive SCHEME_CURRENT
+```
+
+Kompyuter 19:58 da uyg'onadi, bot 20:00 da ishini bajaradi. Kompyuter o'chiq bo'lib, oxirgi 2 kundagi ish kuni o'tkazib yuborilgan bo'lsa, bot yoqilganda o'sha kunni bajaradi (oyning 1-sanasi va oxirgi kunida emas). Bir vaqtda ikki marta yuborilmaydi.
 
 ## Xavfsizlik
 

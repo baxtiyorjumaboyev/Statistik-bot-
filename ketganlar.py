@@ -6,13 +6,14 @@ Har kuni, oyning 2-sanasidan oxirgi kunidan bir kun oldingacha, KETGANLAR_TIME d
 3. STAT dagi joriy oy blokida Ketganlar va Dars boshlagan ustunlarini yangilaydi, foiz bo'yicha saralaydi.
 4. Blokni rasm qilib Telegram guruhga yuboradi.
 
-audit.db (Audit Agent bazasi) yonida bo'lsa ustozlar undan faqat o'qiladi, bo'lmasa HolliHop'dan olinadi.
+Ustoz o'quvchi ketgan kundagi dars jadvalidan (HolliHop) olinadi.
 Google Sheets'da faqat oylik varaq va STAT ga yoziladi.
 
 Buyruqlar:
   python ketganlar.py preview [--xlsx FAYL]   hisoblaydi va ekranga chiqaradi, hech narsa yozmaydi
   python ketganlar.py once                     hozir bir marta bajaradi (yozadi va yuboradi)
   python ketganlar.py run                      jadval bo'yicha har kuni ishlaydi
+  python ketganlar.py wake                     Task Scheduler uyg'otganda: vaqtini kutib, kunning ishini bajaradi
   python ketganlar.py seed-prev FAYL VARAQ OY  o'tgan oy ro'yxatini xlsx nusxadan bazaga yozadi (OY: 2026-10)
   python ketganlar.py requests                 API so'rovlari statistikasi
   python ketganlar.py ping                     Google jadvalga ulanishni tekshiradi
@@ -56,7 +57,6 @@ _HH_HOST = config.HH_DOMAIN.replace("https://", "").replace("http://", "").strip
 PROFILE_URL = f"https://{_HH_HOST if '.' in _HH_HOST else _HH_HOST + '.t8s.ru'}/Profile//{{}}/"
 
 DB_PATH = config.BASE_DIR / "ketganlar.db"
-AUDIT_DB = config.BASE_DIR / "audit.db"
 LOG_PATH = config.BASE_DIR / "ketganlar.log"
 
 MONTHS = ["Yanvar", "Fevral", "Mart", "Aprel", "May", "Iyun",
@@ -211,37 +211,31 @@ def profile_of(hh, conn, client_id):
     return s.get("Id")
 
 
-def teacher_of(hh, conn, edunit_id):
-    """Guruh ustozi: avval Audit Agent bazasidan (faqat o'qish), bo'lmasa HH dan bitta so'rov."""
-    row = conn.execute("SELECT teacher_id, teacher_name FROM teachers WHERE edunit_id=?", (edunit_id,)).fetchone()
-    if row:
-        return row[0], row[1]
-    tid, tname = None, ""
-    if AUDIT_DB.exists():
-        a = sqlite3.connect(f"file:{AUDIT_DB.as_posix()}?mode=ro", uri=True, timeout=30)
-        try:
-            g = a.execute("SELECT current_teachers, teacher_ids, teacher_names FROM groups WHERE id=?", (edunit_id,)).fetchone()
-        finally:
-            a.close()
-        if g:
-            ids = json.loads(g[0] or "[]") or json.loads(g[1] or "[]")
-            names = json.loads(g[2] or "{}")
-            if ids:
-                tid = ids[0]
-                tname = names.get(str(tid), "")
-    if tid is None:
-        units = hh.call("GetEdUnits", id=edunit_id, types=config.GROUP_TYPES).get("EdUnits") or []
-        items = units[0].get("ScheduleItems") or [] if units else []
-        items = sorted(items, key=lambda i: i.get("BeginDate") or "")
-        for item in reversed(items):
-            if item.get("TeacherIds"):
-                tid = item["TeacherIds"][0]
-                tname = (item.get("Teachers") or [""])[0]
-                break
-    if tid is not None:
-        conn.execute("INSERT OR REPLACE INTO teachers VALUES(?, ?, ?)", (edunit_id, tid, clean(tname)))
-        conn.commit()
-    return tid, clean(tname)
+def schedule_of(hh, conn, edunit_id, day):
+    """Guruhning dars jadvali (ustozlar sanalari bilan). Har bir guruh uchun kuniga ko'pi bilan bitta so'rov."""
+    key = f"schedule:{edunit_id}"
+    cached = load_raw(conn, key)
+    if cached and cached.get("day") == day.isoformat():
+        return cached["items"]
+    units = hh.call("GetEdUnits", id=edunit_id, types=config.GROUP_TYPES).get("EdUnits") or []
+    items = [{"BeginDate": (i.get("BeginDate") or "")[:10], "EndDate": (i.get("EndDate") or "")[:10],
+              "TeacherIds": i.get("TeacherIds") or [], "Teachers": i.get("Teachers") or []}
+             for i in ((units[0].get("ScheduleItems") or []) if units else [])]
+    save_raw(conn, key, {"day": day.isoformat(), "items": items})
+    return items
+
+
+def teacher_of(hh, conn, edunit_id, on_date, day):
+    """O'quvchi ketgan kundagi (on_date) ustoz: shu sanani o'z ichiga olgan jadval bandidan.
+    Bunday band bo'lmasa, shu sanagacha bo'lgan eng oxirgi banddan."""
+    on = on_date.isoformat()
+    items = [i for i in schedule_of(hh, conn, edunit_id, day) if i["TeacherIds"] and i["BeginDate"]]
+    covering = [i for i in items if i["BeginDate"] <= on <= (i["EndDate"] or "9999-12-31")]
+    before = [i for i in items if i["BeginDate"] <= on]
+    pick = max(covering or before or items, key=lambda i: i["BeginDate"], default=None)
+    if not pick:
+        return None, ""
+    return pick["TeacherIds"][0], clean((pick["Teachers"] or [""])[0])
 
 
 # ---------- Hisoblash ----------
@@ -488,7 +482,7 @@ def build_plan(hh, conn, sh, day, lookup=True):
             pid = profile_of(hh, conn, cid)
             if pid is None or pid in in_sheet_ids or pid in prev_ids:
                 continue
-            tid, tname = teacher_of(hh, conn, link["EdUnitId"])
+            tid, tname = teacher_of(hh, conn, link["EdUnitId"], parse_date(link["EndDate"]), day)
         else:
             row = conn.execute("SELECT profile_id FROM students WHERE client_id=?", (cid,)).fetchone()
             pid = row[0] if row else f"?{cid}"
@@ -705,32 +699,106 @@ def single_instance():
     return lock
 
 
+def keep_awake(on):
+    """Ish davomida Windows uxlab qolmasligi uchun (faqat Windows'da)."""
+    try:
+        import ctypes
+        ES_CONTINUOUS, ES_SYSTEM_REQUIRED = 0x80000000, 0x00000001
+        ctypes.windll.kernel32.SetThreadExecutionState(ES_CONTINUOUS | (ES_SYSTEM_REQUIRED if on else 0))
+    except Exception:
+        pass
+
+
+def is_done(d):
+    conn = connect()
+    try:
+        return conn.execute("SELECT 1 FROM runs WHERE day=?", (d.isoformat(),)).fetchone() is not None
+    finally:
+        conn.close()
+
+
+def due_day(t):
+    """Hozir bajarilishi kerak bo'lgan kun yoki None.
+    1) Bugun ish kuni, vaqti kelgan va hali bajarilmagan bo'lsa: bugun.
+    2) Kompyuter o'chiq/uxlab qolib, oxirgi 2 kun ichidagi ish kuni o'tkazib yuborilgan bo'lsa: o'sha kun
+       (faqat shu oy ichida va bugun 1-sana yoki oxirgi kun bo'lmasa: u kunlar qo'lda qilinadi)."""
+    d = t.date()
+    if is_work_day(d):
+        if t.time() >= datetime.strptime(SEND_TIME, "%H:%M").time() and not is_done(d):
+            return d
+    if not (2 <= d.day <= last_day(d) - 1):
+        return None
+    for back in (1, 2):
+        m = d - timedelta(days=back)
+        if m.month == d.month and is_work_day(m):
+            return None if is_done(m) else m
+    return None
+
+
+def run_due(d):
+    """Bitta kunning ishini bajaradi; boshqa jarayon shu payt bajarayotgan bo'lsa, kutmay chiqadi."""
+    import socket
+    lock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        lock.bind(("127.0.0.1", int(os.environ.get("KETGANLAR_JOB_PORT") or 47822)))
+    except OSError:
+        log.info("%s ishi boshqa jarayonda bajarilyapti", d)
+        return
+    keep_awake(True)
+    try:
+        if not is_done(d):
+            if d != now().date():
+                log.info("O'tkazib yuborilgan kun bajarilyapti: %s", d)
+            job(d)
+    finally:
+        keep_awake(False)
+        lock.close()
+
+
 def run_forever():
     _lock = single_instance()  # noqa: F841 (jarayon tugaguncha ochiq turadi)
-    hh_time = datetime.strptime(SEND_TIME, "%H:%M").time()
     failures = {}
-    log.info("Ketganlar boti ishga tushdi, har kuni %s da", SEND_TIME)
+    log.info("Ketganlar boti ishga tushdi: dushanba-shanba %s da", SEND_TIME)
     while True:
-        t = now()
-        d = t.date()
-        if is_work_day(d) and t.time() >= hh_time:
-            conn = connect()
-            done = conn.execute("SELECT 1 FROM runs WHERE day=?", (d.isoformat(),)).fetchone()
-            conn.close()
-            tries = failures.get(d, 0)
-            if not done and tries < 3:
-                try:
-                    job(d)
-                except LimitExceeded:
-                    failures[d] = 3
-                except Exception:
-                    failures[d] = tries + 1
-                    log.exception("Ketganlar ishi bajarilmadi (%d-urinish)", tries + 1)
-                    if failures[d] >= 3:
-                        warn_admin(f"Ketganlar boti {fmt(d)} kuni 3 marta urinib ham ishlamadi, logni tekshiring.")
-                    time.sleep(600)
-                    continue
+        d = due_day(now())
+        if d is not None and failures.get(d, 0) < 3:
+            try:
+                run_due(d)
+            except LimitExceeded:
+                failures[d] = 3
+            except Exception:
+                failures[d] = failures.get(d, 0) + 1
+                log.exception("Ketganlar ishi bajarilmadi (%d-urinish)", failures[d])
+                if failures[d] >= 3:
+                    warn_admin(f"Ketganlar boti {fmt(d)} kuni 3 marta urinib ham ishlamadi, logni tekshiring.")
+                time.sleep(600)
+                continue
         time.sleep(60)
+
+
+def wake():
+    """Windows Task Scheduler kompyuterni uyg'otib shu buyruqni ishga tushiradi (SEND_TIME dan bir necha daqiqa oldin).
+    Vaqt kelguncha kompyuterni uyg'oq ushlab turadi, keyin kunning ishini bajaradi."""
+    keep_awake(True)
+    try:
+        target = datetime.combine(now().date(), datetime.strptime(SEND_TIME, "%H:%M").time(), tzinfo=config.TZ)
+        wait = (target - now()).total_seconds()
+        if 0 < wait <= 15 * 60:
+            time.sleep(wait + 5)
+        for attempt in range(3):
+            d = due_day(now())
+            if d is None:
+                return
+            try:
+                run_due(d)
+                return
+            except LimitExceeded:
+                return
+            except Exception:
+                log.exception("wake: ish bajarilmadi (%d-urinish)", attempt + 1)
+                time.sleep(300)
+    finally:
+        keep_awake(False)
 
 
 def setup_logging():
@@ -753,6 +821,8 @@ def main():
         preview(day, xlsx)
     elif cmd == "once":
         job(now().date(), dry="--dry" in args)
+    elif cmd == "wake":
+        wake()
     elif cmd == "run":
         run_forever()
     elif cmd == "seed-prev":
