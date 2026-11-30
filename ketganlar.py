@@ -132,6 +132,7 @@ def connect():
         CREATE TABLE IF NOT EXISTS raw(key TEXT PRIMARY KEY, json TEXT, fetched_at TEXT);
         CREATE TABLE IF NOT EXISTS students(client_id INTEGER PRIMARY KEY, profile_id INTEGER, name TEXT);
         CREATE TABLE IF NOT EXISTS prev_lists(month TEXT, profile_id INTEGER, name TEXT, PRIMARY KEY(month, profile_id));
+        CREATE TABLE IF NOT EXISTS reported(month TEXT, client_id INTEGER, ts TEXT, PRIMARY KEY(month, client_id));
         CREATE TABLE IF NOT EXISTS teachers(edunit_id INTEGER PRIMARY KEY, teacher_id INTEGER, teacher_name TEXT);
         CREATE TABLE IF NOT EXISTS api_log(ts TEXT, method TEXT);
         CREATE TABLE IF NOT EXISTS runs(day TEXT PRIMARY KEY, ts TEXT, added INTEGER, removed INTEGER, requests INTEGER);
@@ -471,9 +472,28 @@ def build_plan(hh, conn, sh, day, lookup=True):
     dismissed = {r[0] for r in conn.execute(
         "SELECT client_id FROM changes WHERE action='ketdi' AND day>=?", (month_from,))}
     new_rows = []
-    pending = [(cid, link) for cid, link in sorted(leavers(links, day).items(), key=lambda x: x[1]["EndDate"])
-               if norm(link.get("StudentName")) not in in_sheet_names | prev_names  # ism bo'yicha bor: so'rov yo'q
-               and link["EdUnitId"] not in closed and cid not in dismissed]  # guruhi bilan tugatganlar (bitiruvchilar) sanalmaydi
+    first = month_start(day)
+    known = in_sheet_names | prev_names  # ism bo'yicha bor: so'rov yo'q
+    candidates = [(cid, link) for cid, link in sorted(leavers(links, day).items(), key=lambda x: x[1]["EndDate"])
+                  if norm(link.get("StudentName")) not in known
+                  and link["EdUnitId"] not in closed]  # guruhi bilan tugatganlar (bitiruvchilar) sanalmaydi
+    # Faqat shu oyda ketganlar qo'shiladi; o'tgan oyda ketgan, lekin o'tgan oy ro'yxatida yo'qlar
+    # qo'shilmaydi va statistikaga kirmaydi: ular haqida faqat xabar beriladi (har biri oyiga bir marta)
+    month_key = first.strftime("%Y-%m")
+    reported = {r[0] for r in conn.execute("SELECT client_id FROM reported WHERE month=?", (month_key,))}
+    suspects = []
+    for cid, link in candidates:
+        if parse_date(link["EndDate"]) < first and cid not in reported:
+            if lookup:
+                pid = profile_of(hh, conn, cid)
+            else:
+                row = conn.execute("SELECT profile_id FROM students WHERE client_id=?", (cid,)).fetchone()
+                pid = row[0] if row else f"?{cid}"
+            suspects.append({"client_id": cid, "profile_id": pid, "name": clean(link.get("StudentName")),
+                             "office": link.get("EdUnitOfficeOrCompanyName") or "",
+                             "group": link.get("EdUnitName") or "", "end": link["EndDate"][:10]})
+    pending = [(cid, link) for cid, link in candidates
+               if parse_date(link["EndDate"]) >= first and cid not in dismissed]
     if lookup and len(pending) > MAX_REQUESTS // 2:
         raise LimitExceeded(f"{len(pending)} ta yangi ketgan chiqdi: har biri uchun profil so'rovi kerak, "
                             f"bu odatdagidan ko'p. Avval preview bilan tekshiring")
@@ -531,7 +551,7 @@ def build_plan(hh, conn, sh, day, lookup=True):
         stat.append({"row": row_no, "office": office, "aktiv": to_num(r[2]), "old_p": r[3], "old_u": r[8],
                      "ketgan": ketgan, "boshlagan": starts.get(office, 0)})
     unknown = sorted(set(per_office) - {s["office"] for s in stat})
-    return {"day": day, "sheet": name, "new": new_rows, "remove": remove, "stat_head": head, "stat": stat,
+    return {"day": day, "sheet": name, "new": new_rows, "suspects": suspects, "remove": remove, "stat_head": head, "stat": stat,
             "unknown_offices": unknown, "requests": hh.count}
 
 
@@ -541,6 +561,10 @@ def print_plan(p):
     for x in p["new"]:
         v = x["values"]
         print(f"  + {v[1]} | ID {v[2]} | {v[3]} | {x['group']} | tugagan {x['end']} | ustoz: {v[4] or '—'} | toifa: {v[5] or '—'}")
+    if p["suspects"]:
+        print(f"\nXato ehtimoli, qo'shilmaydi, xabar yuboriladi ({len(p['suspects'])}):")
+        for x in p["suspects"]:
+            print(f"  ! {x['name']} | ID {x['profile_id']} | {x['office']} | {x['group']} | tugagan {x['end']}")
     print(f"\nQaytganlar, o'chiriladi ({len(p['remove'])}):")
     for x in p["remove"]:
         print(f"  - {x['row']}-qator: {x['name']} | ID {x['profile_id']} | {x['office']} | hozir: {x['groups']}")
@@ -629,6 +653,17 @@ def send_photo(png, caption):
     tg("sendPhoto", fields, {"photo": ("statistika.png", png, "image/png")})
 
 
+def suspects_text(p):
+    prev = MONTHS[prev_month_start(p["day"]).month - 1]
+    lines = [f"Diqqat: {len(p['suspects'])} ta o'quvchida xatolik bor. O'qishi {prev} oyida tugagan, "
+             f"lekin {prev} ro'yxatida yo'q. Ular {p['sheet']} ga qo'shilmadi va statistikaga kirmadi, tekshirib ko'ring:", ""]
+    for i, x in enumerate(p["suspects"], 1):
+        lines.append(f"{i}. {x['name']} ({x['office']}, {x['group']}), tugagan {fmt(parse_date(x['end']))}")
+        if isinstance(x["profile_id"], int):
+            lines.append(PROFILE_URL.format(x["profile_id"]))
+    return "\n".join(lines)
+
+
 def warn_admin(text):
     log.warning(text)
     if ADMIN_CHAT_ID and BOT_TOKEN and not DRY_RUN:
@@ -651,6 +686,12 @@ def job(day, dry=False):
         apply_plan(conn, sh, p)
         png = screenshot(sh, p)
         send_photo(png, f"Ketganlar va dars boshlaganlar, {fmt(day)}")
+        if p["suspects"]:
+            tg("sendMessage", {"chat_id": ADMIN_CHAT_ID or CHAT_ID, "text": suspects_text(p),
+                               "disable_web_page_preview": "true"})
+            conn.executemany("INSERT OR IGNORE INTO reported VALUES(?, ?, ?)",
+                             [(month_start(day).strftime("%Y-%m"), x["client_id"], now().isoformat(timespec="seconds"))
+                              for x in p["suspects"]])
         conn.execute("INSERT OR REPLACE INTO runs VALUES(?, ?, ?, ?, ?)",
                      (day.isoformat(), now().isoformat(timespec="seconds"), len(p["new"]), len(p["remove"]), hh.count))
         conn.commit()

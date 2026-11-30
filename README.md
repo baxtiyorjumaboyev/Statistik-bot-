@@ -7,9 +7,9 @@ Bot HolliHop ma'lumotidan oylik ketganlar ro'yxatini va STAT jadvalini yangilayd
 Dushanbadan shanbagacha har kuni `KETGANLAR_TIME` da (standart 20:00) ishga tushadi, yakshanba dam olish kuni. Oyning 2-sanasidan oxirgi kunidan bir kun oldingacha ishlaydi, 1-sana va oxirgi kun qo'lda qilinadi. Har gal quyidagilarni bajaradi:
 
 1. HolliHop API'dan guruh biriktirishlarini bitta umumiy so'rov bilan oladi. Bot faqat o'qiydi: `Get*` metodlaridan boshqasi taqiqlangan.
-2. **Ketganlarni topadi.** Ketgan deb o'qishi o'tgan oyning 1-sanasidan bugungacha tugagan va bugundan keyin hech qaysi guruhda o'qimaydigan o'quvchi sanaladi. Bunda:
+2. **Ketganlarni topadi.** Ketgan deb o'qishi shu oyning 1-sanasidan bugungacha tugagan va bugundan keyin hech qaysi guruhda o'qimaydigan o'quvchi sanaladi. Bunda:
    - butun guruhi bilan kursni tugatganlar (bitiruvchilar) sanalmaydi;
-   - o'tgan oy ro'yxatida bor o'quvchilar ham sanalmaydi.
+   - o'qishi o'tgan oyda tugagan, lekin o'tgan oy ro'yxatida yo'q o'quvchilar qo'shilmaydi va statistikaga kirmaydi: bot ular haqida admin chatiga xabar beradi (har biri haqida oyiga bir marta).
 3. Yangi ketganlarni oylik varaqqa (masalan `Noyabr2026`) qo'shadi. Yoziladigan ma'lumotlar: sana, ism, HH ID, filial, ustoz (o'quvchi ketgan kundagi), yosh toifasi (guruhdan olinadi), ustoz ID va profil havolasi.
 4. Oylik varaqdagi o'quvchi yana faol guruhga qaytgan bo'lsa, uning qatorini o'chiradi. O'chirishdan oldin HH ID tekshiriladi va qator bazaga zaxira qilinadi.
 5. Bot qo'shgan qatorni kimdir qo'lda o'chirsa, uni qayta qo'shmaydi.
