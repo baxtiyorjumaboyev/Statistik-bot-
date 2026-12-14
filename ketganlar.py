@@ -49,7 +49,7 @@ CHAT_ID = os.environ.get("KETGANLAR_CHAT_ID", "") or os.environ.get("ADMIN_ID", 
 THREAD_ID = os.environ.get("KETGANLAR_THREAD_ID", "")
 # So'rovlar chegaradan oshsa ogohlantirish shu chatga boradi (bo'sh bo'lsa faqat logga yoziladi)
 ADMIN_CHAT_ID = os.environ.get("KETGANLAR_ADMIN_CHAT_ID", "") or os.environ.get("ADMIN_ID", "")
-SEND_TIME = os.environ.get("KETGANLAR_TIME", "19:30")
+SEND_TIME = os.environ.get("KETGANLAR_TIME", "18:00")
 # Bitta ishga tushishda HH ga ko'pi bilan shuncha so'rov; oshsa ish to'xtaydi va xabar beriladi
 MAX_REQUESTS = int(os.environ.get("KETGANLAR_MAX_REQUESTS") or 40)
 DRY_RUN = os.environ.get("KETGANLAR_DRY_RUN", "0") == "1"
@@ -609,6 +609,11 @@ def build_plan(hh, conn, sh, day, lookup=True):
     for row_no, r in block:
         office = r[1].strip()
         ketgan = per_office.get(office, 0) - int(to_num(r[5])) - int(to_num(r[6]))
+        if ketgan < 0:
+            # Ketganlar soni manfiy bo'lolmaydi: R/S dagi o'quvchilar oylik varaqda yo'q (xodimlar tekshiradi)
+            log.warning("%s: Ketganlar manfiy chiqdi (%d qator - R %s - S %s), 0 yozildi", office,
+                        per_office.get(office, 0), r[5], r[6])
+            ketgan = 0
         stat.append({"row": row_no, "office": office, "aktiv": to_num(r[2]), "old_p": r[3], "old_u": r[8],
                      "ketgan": ketgan, "boshlagan": starts.get(office, 0)})
     unknown = sorted(set(per_office) - {s["office"] for s in stat})

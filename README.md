@@ -4,7 +4,7 @@ Bot HolliHop ma'lumotidan oylik ketganlar ro'yxatini va STAT jadvalini yangilayd
 
 ## Nima qiladi
 
-Dushanbadan shanbagacha har kuni `KETGANLAR_TIME` da (standart 19:30) ishga tushadi, yakshanba dam olish kuni. Oyning 2-sanasidan oxirgi kunidan bir kun oldingacha ishlaydi, 1-sana va oxirgi kun qo'lda qilinadi. Har gal quyidagilarni bajaradi:
+Dushanbadan shanbagacha har kuni `KETGANLAR_TIME` da (standart 18:00) ishga tushadi, yakshanba dam olish kuni. Oyning 2-sanasidan oxirgi kunidan bir kun oldingacha ishlaydi, 1-sana va oxirgi kun qo'lda qilinadi. Har gal quyidagilarni bajaradi:
 
 1. HolliHop API'dan guruh biriktirishlarini bitta umumiy so'rov bilan oladi. Bot faqat o'qiydi: `Get*` metodlaridan boshqasi taqiqlangan.
 2. **Ketganlarni topadi.** Ketgan deb o'qishi shu oyning 1-sanasidan bugungacha tugagan va bugundan keyin hech qaysi guruhda o'qimaydigan o'quvchi sanaladi. Bunda:
@@ -58,13 +58,13 @@ Kompyuter yoqilganda avtomatik ishga tushishi uchun `install_ketganlar_autostart
 ```powershell
 $dir = "C:\yo'l\Statistik-bot"
 $a = New-ScheduledTaskAction -Execute "pythonw.exe" -Argument "`"$dir\ketganlar.py`" wake" -WorkingDirectory $dir
-$t = New-ScheduledTaskTrigger -Weekly -DaysOfWeek Monday,Tuesday,Wednesday,Thursday,Friday,Saturday -At "19:28"
+$t = New-ScheduledTaskTrigger -Weekly -DaysOfWeek Monday,Tuesday,Wednesday,Thursday,Friday,Saturday -At "17:58"
 $s = New-ScheduledTaskSettingsSet -WakeToRun -StartWhenAvailable -MultipleInstances IgnoreNew
 Register-ScheduledTask -TaskName "Ketganlar bot" -Action $a -Trigger $t -Settings $s
 powercfg /setacvalueindex SCHEME_CURRENT SUB_SLEEP BD3B718A-0680-4D9D-8AB2-E1D2B4AC806D 1; powercfg /setactive SCHEME_CURRENT
 ```
 
-Kompyuter 19:28 da uyg'onadi, bot 19:30 da ishini bajaradi. Kuniga faqat bitta xabar ketadi: rasm yuborilishi bilan kun «bajarildi» deb belgilanadi, keyingi xato qayta yuborishga olib kelmaydi. Kompyuter 19:30 da o'chiq bo'lsa, o'sha kuni yoqilganda bir marta yuboradi; o'tib ketgan kunlar keyin yuborilmaydi.
+Kompyuter 17:58 da uyg'onadi, bot 18:00 da ishini bajaradi. Kuniga faqat bitta xabar ketadi: rasm yuborilishi bilan kun «bajarildi» deb belgilanadi, keyingi xato qayta yuborishga olib kelmaydi. Kompyuter 18:00 da o'chiq bo'lsa, o'sha kuni yoqilganda bir marta yuboradi; o'tib ketgan kunlar keyin yuborilmaydi.
 
 ## Xavfsizlik
 
