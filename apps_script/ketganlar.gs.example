@@ -1,11 +1,11 @@
 /**
  * Ketganlar boti uchun ko'prik.
  * Kompyuterdagi bot shu skript orqali jadvalga yozadi.
- * Faqat oylik varaqlar (masalan Noyabr2026) va STAT bilan ishlaydi, boshqa varaqlarga ruxsat yo'q.
+ * Faqat oylik varaqlar (masalan Noyabr2026 yoki Dekabr) va STAT bilan ishlaydi, boshqa varaqlarga ruxsat yo'q.
  * Maxfiy kalit (SECRET) botdagi .env bilan bir xil bo'lishi kerak. Uni hech kimga bermang.
  */
 const SECRET = 'BU_YERGA_.env_DAGI_KETGANLAR_GAS_SECRET';
-const MONTH_SHEET = /^(Yanvar|Fevral|Mart|Aprel|May|Iyun|Iyul|Avgust|Sentabr|Oktabr|Noyabr|Dekabr)\d{4}$/;
+const MONTH_SHEET = /^(Yanvar|Fevral|Mart|Aprel|May|Iyun|Iyul|Avgust|Sentabr|Oktabr|Noyabr|Dekabr)(\d{4})?$/;
 
 function allowed_(name) {
   return name === 'STAT' || MONTH_SHEET.test(name);

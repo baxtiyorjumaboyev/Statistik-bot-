@@ -2,7 +2,9 @@
 
 Har kuni, oyning 2-sanasidan oxirgi kunidan bir kun oldingacha, KETGANLAR_TIME da:
 1. HolliHop'dan guruh biriktirishlarini bitta umumiy so'rov bilan oladi.
-2. Oylik varaqqa (masalan Noyabr2026) yangi ketganlarni qo'shadi, qaytganlarni o'chiradi.
+2. Oylik varaqqa (masalan Noyabr2026 yoki Dekabr) yangi ketganlarni qo'shadi, qaytganlarni o'chiradi.
+   Oylik varaqqa faqat shu oyda guruhdan chiqarilganlar tushadi (butun guruhi bilan bitirganlar ham;
+   ularni xodimlar o'zi ajratadi). O'tgan oy ko'chirilmaydi.
 3. STAT dagi joriy oy blokida Ketganlar va Dars boshlagan ustunlarini yangilaydi, foiz bo'yicha saralaydi.
 4. Blokni rasm qilib Telegram guruhga yuboradi.
 
@@ -47,7 +49,7 @@ CHAT_ID = os.environ.get("KETGANLAR_CHAT_ID", "") or os.environ.get("ADMIN_ID", 
 THREAD_ID = os.environ.get("KETGANLAR_THREAD_ID", "")
 # So'rovlar chegaradan oshsa ogohlantirish shu chatga boradi (bo'sh bo'lsa faqat logga yoziladi)
 ADMIN_CHAT_ID = os.environ.get("KETGANLAR_ADMIN_CHAT_ID", "") or os.environ.get("ADMIN_ID", "")
-SEND_TIME = os.environ.get("KETGANLAR_TIME", "20:00")
+SEND_TIME = os.environ.get("KETGANLAR_TIME", "19:30")
 # Bitta ishga tushishda HH ga ko'pi bilan shuncha so'rov; oshsa ish to'xtaydi va xabar beriladi
 MAX_REQUESTS = int(os.environ.get("KETGANLAR_MAX_REQUESTS") or 40)
 DRY_RUN = os.environ.get("KETGANLAR_DRY_RUN", "0") == "1"
@@ -101,6 +103,32 @@ def last_day(d):
 
 def sheet_name(d):
     return f"{MONTHS[d.month - 1]}{d.year}"
+
+
+def month_sheet(sh, d):
+    """Jadvaldagi oylik varaq nomi: avval «Dekabr2026», bo'lmasa yilsiz «Dekabr» (2026-dekabrdan yilsiz ochilgan)."""
+    errors = []
+    for name in (sheet_name(d), MONTHS[d.month - 1]):
+        try:
+            dates = sh.get(f"{name}!A2:A")
+        except Exception as e:
+            errors.append(f"{name}: {e}")
+            continue
+        if name != sheet_name(d):
+            # Yilsiz «Dekabr» kelasi yil ham shu nomda bo'ladi: ichida boshqa oy/yil sanasi bo'lsa ishlatilmaydi
+            other = set()
+            for r in dates:
+                try:
+                    x = datetime.strptime((r[0] if r else "").strip(), "%d.%m.%Y").date()
+                except ValueError:
+                    continue
+                if (x.year, x.month) != (d.year, d.month):
+                    other.add(x.strftime("%m.%Y"))
+            if other:
+                errors.append(f"{name}: ichida boshqa oy sanalari bor ({', '.join(sorted(other))})")
+                continue
+        return name
+    raise RuntimeError("Oylik varaq topilmadi (" + "; ".join(errors) + ")")
 
 
 def is_work_day(d):
@@ -433,18 +461,29 @@ def find_stat_block(sh, day):
     """STAT varag'ida joriy oy bloki: sarlavhasida «1-<Oy> holati» bo'lgan qator."""
     rows = sh.get("STAT!M1:Z1200")
     key = f"1-{MONTHS[day.month - 1].lower()}"
+    found = None
+    # Yangi bloklar pastga qo'shiladi: bir xil oy nomli bloklardan eng pastdagisi olinadi
+    # (aks holda kelasi yil iyulida 2026-yil iyul bloki ustidan yozilib ketardi)
     for i, r in enumerate(rows):
         cell = norm(r[2]) if len(r) > 2 else ""
         if key in cell and "holati" in cell:
-            head = i + 1
             data = []
             j = i + 2
             while j < len(rows) and len(rows[j]) > 1 and rows[j][1].strip() and to_int(rows[j][0]) is not None:
                 data.append((j + 1, rows[j] + [""] * (14 - len(rows[j]))))
                 j += 1
-            if not data:
-                break
+            if data:
+                found = (i + 1, data, r[0] if r else "")
+    if found:
+        head, data, stamp = found
+        try:
+            d = datetime.strptime(stamp.strip(), "%d.%m.%Y").date()
+        except ValueError:
+            d = None  # yangi blok: sana katagi hali bo'sh
+        if d is None or (d.year, d.month) == (day.year, day.month):
             return head, data
+        raise RuntimeError(f"STAT dagi eng oxirgi «1-{MONTHS[day.month - 1]} holati» bloki {stamp} sanasiga tegishli "
+                           f"(o'tgan yil). {day.year}-yil uchun yangi blok qo'shing")
     raise RuntimeError(f"STAT varag'ida «1-{MONTHS[day.month - 1]} holati» bloki topilmadi")
 
 
@@ -452,21 +491,32 @@ def find_stat_block(sh, day):
 
 def build_plan(hh, conn, sh, day, lookup=True):
     """lookup=False: har bir o'quvchi uchun alohida so'rov yuborilmaydi (faqat ko'rib chiqish uchun)."""
-    name = sheet_name(day)
+    name = month_sheet(sh, day)
     links = fetch_window(hh, conn, day)
     rows = read_month_sheet(sh, name)
     in_sheet_ids = {to_int(r[2]) for _, r in rows if to_int(r[2])}
     in_sheet_names = {norm(r[1]) for _, r in rows}
 
     prev_month = prev_month_start(day).strftime("%Y-%m")
+    prev_rows = None
     prev = conn.execute("SELECT profile_id, name FROM prev_lists WHERE month=?", (prev_month,)).fetchall()
     if not prev:
-        raise RuntimeError(f"O'tgan oy ({prev_month}) ro'yxati bazada yo'q: avval seed-prev bilan yuklang")
+        # O'tgan oy ro'yxati bazada yo'q bo'lsa, o'tgan oy varag'idan olinadi (faqat ID va ism)
+        prev_rows = read_month_sheet(sh, month_sheet(sh, prev_month_start(day)))
+        if lookup:
+            conn.executemany("INSERT OR IGNORE INTO prev_lists VALUES(?, ?, ?)",
+                             [(prev_month, to_int(r[2]), norm(r[1])) for _, r in prev_rows if to_int(r[2])])
+            conn.commit()
+        prev = [(to_int(r[2]), norm(r[1])) for _, r in prev_rows if to_int(r[2])]
     prev_ids = {p[0] for p in prev}
     prev_names = {p[1] for p in prev}
 
-    # 1) Yangi ketganlar: jadvalda ham, o'tgan oy ro'yxatida ham yo'qlar
     closed = closed_groups(links, day)
+
+    month_key = month_start(day).strftime("%Y-%m")
+    carry = []  # 2026-12-02 dan o'tgan oy ko'chirilmaydi: varaqqa faqat shu oyda guruhdan chiqarilganlar tushadi
+
+    # 1) Yangi ketganlar: jadvalda ham, o'tgan oy ro'yxatida ham yo'qlar
     # Bot shu oy oldin qo'shgan, keyin jadvaldan qo'lda o'chirilganlar qayta qo'shilmaydi
     month_from = month_start(day).isoformat()
     dismissed = {r[0] for r in conn.execute(
@@ -476,7 +526,9 @@ def build_plan(hh, conn, sh, day, lookup=True):
     known = in_sheet_names | prev_names  # ism bo'yicha bor: so'rov yo'q
     candidates = [(cid, link) for cid, link in sorted(leavers(links, day).items(), key=lambda x: x[1]["EndDate"])
                   if norm(link.get("StudentName")) not in known
-                  and link["EdUnitId"] not in closed]  # guruhi bilan tugatganlar (bitiruvchilar) sanalmaydi
+                  # Shu oyda guruhi bilan tugatganlar (bitiruvchilar) ham qo'shiladi: ularni xodimlar o'zi ajratadi.
+                  # O'tgan oyda guruhi bilan tugatganlar xatolik emas, ular haqida xabar berilmaydi.
+                  and (link["EdUnitId"] not in closed or parse_date(link["EndDate"]) >= month_start(day))]
     # Faqat shu oyda ketganlar qo'shiladi; o'tgan oyda ketgan, lekin o'tgan oy ro'yxatida yo'qlar
     # qo'shilmaydi va statistikaga kirmaydi: ular haqida faqat xabar beriladi (har biri oyiga bir marta)
     month_key = first.strftime("%Y-%m")
@@ -494,9 +546,17 @@ def build_plan(hh, conn, sh, day, lookup=True):
                              "group": link.get("EdUnitName") or "", "end": link["EndDate"][:10]})
     pending = [(cid, link) for cid, link in candidates
                if parse_date(link["EndDate"]) >= first and cid not in dismissed]
-    if lookup and len(pending) > MAX_REQUESTS // 2:
-        raise LimitExceeded(f"{len(pending)} ta yangi ketgan chiqdi: har biri uchun profil so'rovi kerak, "
-                            f"bu odatdagidan ko'p. Avval preview bilan tekshiring")
+    if lookup and len(pending) > 150:
+        raise LimitExceeded(f"{len(pending)} ta yangi ketgan chiqdi, bu odatdagidan juda ko'p. Avval preview bilan tekshiring")
+    uncached = [cid for cid, _ in pending
+                if not conn.execute("SELECT 1 FROM students WHERE client_id=?", (cid,)).fetchone()]
+    if lookup and len(uncached) > 10:
+        # Ko'p o'quvchi (masalan butun guruh bitirgan): profillar bittalab emas, umumiy ro'yxatdan olinadi
+        for s in hh.paged("GetStudents", "Students"):
+            if s.get("ClientId"):
+                conn.execute("INSERT OR REPLACE INTO students VALUES(?, ?, ?)", (s["ClientId"], s.get("Id"), clean(
+                    " ".join(filter(None, [s.get("LastName"), s.get("FirstName"), s.get("MiddleName")])))))
+        conn.commit()
     for cid, link in pending:
         if lookup:
             pid = profile_of(hh, conn, cid)
@@ -543,6 +603,7 @@ def build_plan(hh, conn, sh, day, lookup=True):
     removed_rows = {x["row"] for x in remove}
     per_office = Counter(r[3].strip() for row_no, r in rows if row_no not in removed_rows)
     per_office.update(x["office"] for x in new_rows)
+    per_office.update(str(v[3]).strip() for v in carry)
     head, block = find_stat_block(sh, day)
     stat = []
     for row_no, r in block:
@@ -551,12 +612,16 @@ def build_plan(hh, conn, sh, day, lookup=True):
         stat.append({"row": row_no, "office": office, "aktiv": to_num(r[2]), "old_p": r[3], "old_u": r[8],
                      "ketgan": ketgan, "boshlagan": starts.get(office, 0)})
     unknown = sorted(set(per_office) - {s["office"] for s in stat})
-    return {"day": day, "sheet": name, "new": new_rows, "suspects": suspects, "remove": remove, "stat_head": head, "stat": stat,
+    return {"day": day, "sheet": name, "month": month_key, "carry": carry, "new": new_rows, "suspects": suspects, "remove": remove, "stat_head": head, "stat": stat,
             "unknown_offices": unknown, "requests": hh.count}
 
 
 def print_plan(p):
     print(f"\n=== {fmt(p['day'])} | varaq: {p['sheet']} | HH so'rovlari: {p['requests']} ===")
+    if p["carry"]:
+        print(f"\nO'tgan oy varag'idan ko'chiriladi ({len(p['carry'])}):")
+        for v in p["carry"]:
+            print(f"  > {v[1]} | ID {v[2]} | {v[3]} | ustoz: {v[4] or '—'} | toifa: {v[5] or '—'}")
     print(f"\nYangi ketganlar ({len(p['new'])}):")
     for x in p["new"]:
         v = x["values"]
@@ -591,12 +656,22 @@ def apply_plan(conn, sh, p):
     for x in p["remove"]:
         conn.execute("INSERT INTO changes VALUES(?, ?, 'qaytdi', ?, ?, ?, ?, ?)",
                      (stamp, day, x["profile_id"], x["client_id"], x["name"], x["office"], x["groups"]))
-    if p["new"]:
-        last = len(sh.get(f"{name}!A1:A")) + 1
-        end = last + len(p["new"]) - 1
+    values = p["carry"] + [x["values"] for x in p["new"]]
+    if values:
+        if not sh.get(f"{name}!A1:O1"):
+            # Yangi ochilgan bo'sh varaq: sarlavha qatori o'tgan oy varag'idan olinadi
+            head = sh.get(f"{month_sheet(sh, prev_month_start(p['day']))}!A1:O1")
+            if head:
+                sh.update([(f"{name}!A1:O1", [head[0] + [""] * (15 - len(head[0]))], False)])
+        # A–D bo'yicha: Sana (A) yozilmay qo'lda qo'shilgan qator ustidan yozib yuborilmasligi uchun
+        last = max(len(sh.get(f"{name}!A1:D")), 1) + 1
+        end = last + len(values) - 1
         # Sana (A) mavjud qatorlardagidek matn bo'lib yoziladi, qolgani (ID raqam) o'z holicha
-        sh.update([(f"{name}!A{last}:A{end}", [x["values"][:1] for x in p["new"]], True),
-                   (f"{name}!B{last}:I{end}", [x["values"][1:] for x in p["new"]], False)])
+        sh.update([(f"{name}!A{last}:A{end}", [v[:1] for v in values], True),
+                   (f"{name}!B{last}:I{end}", [v[1:] for v in values], False)])
+    if load_raw(conn, f"carry:{p['month']}") is None:
+        save_raw(conn, f"carry:{p['month']}", {"day": day, "rows": len(p["carry"])})
+    if p["new"]:
         for x in p["new"]:
             conn.execute("INSERT INTO changes VALUES(?, ?, 'ketdi', ?, ?, ?, ?, ?)",
                          (stamp, day, x["profile_id"], x["client_id"], x["values"][1], x["office"], x["group"]))
@@ -664,6 +739,26 @@ def suspects_text(p):
     return "\n".join(lines)
 
 
+def split_text(text, limit=4000):
+    """Telegram xabari 4096 belgidan oshmasligi uchun matnni qatorlar bo'yicha bo'laklarga ajratadi."""
+    parts, cur = [], ""
+    for line in text.split("\n"):
+        while len(line) > limit:
+            if cur:
+                parts.append(cur)
+                cur = ""
+            parts.append(line[:limit])
+            line = line[limit:]
+        if cur and len(cur) + 1 + len(line) > limit:
+            parts.append(cur)
+            cur = line
+        else:
+            cur = f"{cur}\n{line}" if cur else line
+    if cur:
+        parts.append(cur)
+    return parts
+
+
 def warn_admin(text):
     log.warning(text)
     if ADMIN_CHAT_ID and BOT_TOKEN and not DRY_RUN:
@@ -673,7 +768,8 @@ def warn_admin(text):
             log.exception("Ogohlantirishni yuborib bo'lmadi")
 
 
-def job(day, dry=False):
+def job(day, dry=False, manual=False):
+    """manual=True (once buyrug'i): kun «bajarildi» deb belgilanmaydi, kechki jadvaldagi yuborish baribir bo'ladi."""
     conn = connect()
     hh = CountingClient(conn)
     try:
@@ -686,15 +782,26 @@ def job(day, dry=False):
         apply_plan(conn, sh, p)
         png = screenshot(sh, p)
         send_photo(png, f"Ketganlar va dars boshlaganlar, {fmt(day)}")
-        if p["suspects"]:
-            tg("sendMessage", {"chat_id": ADMIN_CHAT_ID or CHAT_ID, "text": suspects_text(p),
-                               "disable_web_page_preview": "true"})
-            conn.executemany("INSERT OR IGNORE INTO reported VALUES(?, ?, ?)",
-                             [(month_start(day).strftime("%Y-%m"), x["client_id"], now().isoformat(timespec="seconds"))
-                              for x in p["suspects"]])
-        conn.execute("INSERT OR REPLACE INTO runs VALUES(?, ?, ?, ?, ?)",
-                     (day.isoformat(), now().isoformat(timespec="seconds"), len(p["new"]), len(p["remove"]), hh.count))
+        log.info("%s: statistika rasmi Telegramga yuborildi%s", day, " (qo'lda)" if manual else "")
+        # Rasm ketishi bilan kun «bajarildi» deb yoziladi: keyingi qadamlardagi xato qayta urinishga
+        # va rasmning ikkinchi marta yuborilishiga olib kelmasin (kuniga faqat bitta xabar)
+        if not manual:
+            conn.execute("INSERT OR REPLACE INTO runs VALUES(?, ?, ?, ?, ?)",
+                         (day.isoformat(), now().isoformat(timespec="seconds"), len(p["new"]), len(p["remove"]), hh.count))
         conn.commit()
+        if p["suspects"]:
+            try:
+                for part in split_text(suspects_text(p)):
+                    tg("sendMessage", {"chat_id": ADMIN_CHAT_ID or CHAT_ID, "text": part,
+                                       "disable_web_page_preview": "true"})
+                log.info("%s: %d ta o'quvchi haqida xatolik xabari yuborildi: %s", day, len(p["suspects"]),
+                         ", ".join(str(x["profile_id"]) for x in p["suspects"]))
+                conn.executemany("INSERT OR IGNORE INTO reported VALUES(?, ?, ?)",
+                                 [(month_start(day).strftime("%Y-%m"), x["client_id"], now().isoformat(timespec="seconds"))
+                                  for x in p["suspects"]])
+                conn.commit()
+            except Exception:
+                log.exception("%s: xatolik haqidagi xabarni yuborib bo'lmadi (rasm yuborilgan)", day)
         log.info("%s: +%d ketgan, -%d qaytgan, HH so'rovlari: %d", day, len(p["new"]), len(p["remove"]), hh.count)
         return p
     except LimitExceeded as e:
@@ -759,30 +866,44 @@ def is_done(d):
 
 
 def due_day(t):
-    """Hozir bajarilishi kerak bo'lgan kun yoki None.
-    1) Bugun ish kuni, vaqti kelgan va hali bajarilmagan bo'lsa: bugun.
-    2) Kompyuter o'chiq/uxlab qolib, oxirgi 2 kun ichidagi ish kuni o'tkazib yuborilgan bo'lsa: o'sha kun
-       (faqat shu oy ichida va bugun 1-sana yoki oxirgi kun bo'lmasa: u kunlar qo'lda qilinadi)."""
+    """Hozir bajarilishi kerak bo'lgan kun yoki None: bugun ish kuni, vaqti (SEND_TIME) kelgan va hali
+    bajarilmagan bo'lsa, bugun. Kuniga faqat bitta xabar: o'tkazib yuborilgan o'tgan kunlar keyin yuborilmaydi."""
     d = t.date()
-    if is_work_day(d):
-        if t.time() >= datetime.strptime(SEND_TIME, "%H:%M").time() and not is_done(d):
-            return d
-    if not (2 <= d.day <= last_day(d) - 1):
-        return None
-    for back in (1, 2):
-        m = d - timedelta(days=back)
-        if m.month == d.month and is_work_day(m):
-            return None if is_done(m) else m
+    if is_work_day(d) and t.time() >= datetime.strptime(SEND_TIME, "%H:%M").time() and not is_done(d):
+        return d
     return None
 
 
-def run_due(d):
-    """Bitta kunning ishini bajaradi; boshqa jarayon shu payt bajarayotgan bo'lsa, kutmay chiqadi."""
+def skip_reason(d):
+    """Shu kuni jadval bo'yicha nega yuborilmasligi (logga yozish uchun)."""
+    if d.weekday() == 6:
+        return "yakshanba, dam olish kuni"
+    if not (2 <= d.day <= last_day(d) - 1):
+        return "oyning 1-sanasi yoki oxirgi kuni, bu kunni xodimlar qo'lda qiladi"
+    conn = connect()
+    try:
+        row = conn.execute("SELECT ts FROM runs WHERE day=?", (d.isoformat(),)).fetchone()
+    finally:
+        conn.close()
+    return f"bugungi ish allaqachon bajarilgan ({row[0]})" if row else "sababi noma'lum"
+
+
+def job_lock():
+    """Jadvalga yozadigan ish bir vaqtda faqat bitta jarayonda bajarilishi uchun qulf (band bo'lsa None)."""
     import socket
     lock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
         lock.bind(("127.0.0.1", int(os.environ.get("KETGANLAR_JOB_PORT") or 47822)))
     except OSError:
+        lock.close()
+        return None
+    return lock
+
+
+def run_due(d):
+    """Bitta kunning ishini bajaradi; boshqa jarayon shu payt bajarayotgan bo'lsa, kutmay chiqadi."""
+    lock = job_lock()
+    if lock is None:
         log.info("%s ishi boshqa jarayonda bajarilyapti", d)
         return
     keep_awake(True)
@@ -800,8 +921,13 @@ def run_forever():
     _lock = single_instance()  # noqa: F841 (jarayon tugaguncha ochiq turadi)
     failures = {}
     log.info("Ketganlar boti ishga tushdi: dushanba-shanba %s da", SEND_TIME)
+    noted = None
     while True:
-        d = due_day(now())
+        t = now()
+        d = due_day(t)
+        if d is None and noted != t.date() and t.time() >= datetime.strptime(SEND_TIME, "%H:%M").time():
+            noted = t.date()
+            log.info("%s %s: yuborilmaydi, %s", t.date(), SEND_TIME, skip_reason(t.date()))
         if d is not None and failures.get(d, 0) < 3:
             try:
                 run_due(d)
@@ -829,6 +955,7 @@ def wake():
         for attempt in range(3):
             d = due_day(now())
             if d is None:
+                log.info("wake: %s yuborilmaydi, %s", now().date(), skip_reason(now().date()))
                 return
             try:
                 run_due(d)
@@ -861,7 +988,14 @@ def main():
         day = date.fromisoformat(args[args.index("--day") + 1]) if "--day" in args else now().date()
         preview(day, xlsx)
     elif cmd == "once":
-        job(now().date(), dry="--dry" in args)
+        lock = job_lock()
+        if lock is None:
+            print("Hozir bot jadval bo'yicha ishlayapti, bir daqiqadan keyin qayta urinib ko'ring.")
+            return
+        try:
+            job(now().date(), dry="--dry" in args, manual=True)
+        finally:
+            lock.close()
     elif cmd == "wake":
         wake()
     elif cmd == "run":
@@ -880,4 +1014,11 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (SystemExit, KeyboardInterrupt):
+        raise
+    except Exception:
+        # Qo'lda (once) yoki oynasiz (pythonw) ishga tushganda ham xato logda qolsin
+        log.exception("ketganlar.py %s xato bilan tugadi", " ".join(sys.argv[1:]))
+        raise

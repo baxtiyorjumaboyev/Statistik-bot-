@@ -1,6 +1,6 @@
 @echo off
 chcp 65001 >nul
-rem Ketganlar boti: kompyuter yoqilganda oynasiz ishga tushadi va har kuni (yakshanbadan tashqari) 20:00 da yuboradi.
+rem Ketganlar boti: kompyuter yoqilganda oynasiz ishga tushadi va har kuni (yakshanbadan tashqari) 19:30 da yuboradi.
 cd /d "%~dp0"
 for /f "delims=" %%p in ('python -c "import sys, os; print(os.path.join(os.path.dirname(sys.executable), 'pythonw.exe'))"') do set "PYW=%%p"
 set "VBS=%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\Ketganlar bot.vbs"
